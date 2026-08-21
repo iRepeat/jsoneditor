@@ -1,0 +1,21 @@
+{
+  "name": "JsonEditor",
+  "short_name": "JsonEditor",
+  "description": "简单 Json 编辑器",
+  "start_url": "./index.html?clipboard",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#3883fa",
+  "lang": "zh-CN",
+  "icons": [
+    { "src": "assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "assets/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" },
+    { "src": "assets/icon.png", "sizes": "128x128", "type": "image/png" }
+  ],
+  "shortcuts": [
+    { "name": "读取剪贴板", "url": "./index.html?clipboard" },
+    { "name": "空白编辑器", "url": "./index.html?none" },
+    { "name": "上次编辑的内容", "url": "./index.html" }
+  ]
+}

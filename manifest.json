@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "JsonEditor",
+  "version": "2.0.0",
+  "description": "简单 Json 编辑器",
+  "icons": {
+    "16": "assets/icon.png",
+    "48": "assets/icon.png",
+    "128": "assets/icon.png"
+  },
+  "permissions": ["clipboardRead"],
+  "background": {
+    "service_worker": "extension/background.js"
+  },
+  "action": {
+    "default_title": "打开 JsonEditor（自动读取剪贴板）"
+  },
+  "omnibox": { "keyword": "json" },
+  "commands": {
+    "open-with-clipboard": {
+      "suggested_key": { "default": "Alt+Shift+J" },
+      "description": "打开 JsonEditor 并加载剪贴板内容"
+    }
+  }
+}
