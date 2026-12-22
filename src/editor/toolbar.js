@@ -1,4 +1,4 @@
-import { readHistory, pushHistory } from '../data/documents.js'
+import { readHistory, pushHistory, removeHistory } from '../data/documents.js'
 import { showDropdown } from '../ui/dropdown.js'
 import { toast } from '../ui/toast.js'
 import { applyFontSize, zoom } from './font-size.js'
@@ -27,6 +27,9 @@ export function installToolbar (container, editor) {
         select: () => {
           if (typeof item.value === 'string') editor.setText(item.value)
           else editor.set(item.value)
+        },
+        remove: async () => {
+          await removeHistory(item.timestamp)
         }
       }
     }))

@@ -35,3 +35,12 @@ export async function pushHistory (value) {
   items.unshift({ timestamp: Date.now(), value })
   return idb.set(HISTORY_KEY, items.slice(0, HISTORY_MAX))
 }
+
+export async function removeHistory (timestamp) {
+  const items = await readHistory()
+  const idx = items.findIndex((item) => item.timestamp === timestamp)
+  if (idx === -1) return items
+  items.splice(idx, 1)
+  await idb.set(HISTORY_KEY, items)
+  return items
+}

@@ -148,9 +148,35 @@ body {
   width: 280px;
 }
 
+.jsoneditor-contextmenu.dropdown--rich .jsoneditor-menu li.dropdown-item-row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+}
+
 .jsoneditor-contextmenu.dropdown--rich .jsoneditor-menu button.dropdown-item--rich {
-  width: 100%;
-  padding: 6px 10px;
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  padding: 6px 8px 6px 10px;
+}
+
+.jsoneditor-contextmenu.dropdown--rich .jsoneditor-menu button.dropdown-item__remove {
+  flex: none;
+  width: 26px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #aaa;
+  font-size: 15px;
+  line-height: 1;
+  text-align: center;
+}
+
+.jsoneditor-contextmenu.dropdown--rich .jsoneditor-menu button.dropdown-item__remove:hover {
+  color: #d93025;
+  background-color: #fce8e6;
 }
 
 .jsoneditor-contextmenu.dropdown--rich li + li {

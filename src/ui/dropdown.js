@@ -29,6 +29,28 @@ export function showDropdown (anchor, items) {
 
     const li = document.createElement('li')
     li.appendChild(button)
+
+    if (item.remove) {
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'dropdown-item__remove'
+      del.title = '删除这条历史'
+      del.textContent = '×'
+      del.onclick = async (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        const keepOpen = await item.remove()
+        if (keepOpen === false) {
+          closeDropdown()
+        } else {
+          li.remove()
+          if (!list.children.length) closeDropdown()
+        }
+      }
+      li.className = 'dropdown-item-row'
+      li.appendChild(del)
+    }
+
     list.appendChild(li)
   }
 
