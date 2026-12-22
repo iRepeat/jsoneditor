@@ -10,10 +10,17 @@ export function showDropdown (anchor, items) {
   for (const item of items) {
     const button = document.createElement('button')
     button.type = 'button'
-    button.className = 'jsoneditor-type-modes'
-    button.title = item.text
+    button.className = 'jsoneditor-type-modes' + (item.subtext ? ' dropdown-item--rich' : '')
+    button.title = item.title || item.text
     button.appendChild(element('div', 'jsoneditor-icon'))
-    button.appendChild(element('div', 'jsoneditor-text', item.text))
+    if (item.subtext) {
+      const content = element('div', 'dropdown-item__body')
+      content.appendChild(element('div', 'dropdown-item__title', item.text))
+      content.appendChild(element('div', 'dropdown-item__sub', item.subtext))
+      button.appendChild(content)
+    } else {
+      button.appendChild(element('div', 'jsoneditor-text', item.text))
+    }
     button.onclick = (event) => {
       event.preventDefault()
       closeDropdown()
@@ -25,7 +32,7 @@ export function showDropdown (anchor, items) {
     list.appendChild(li)
   }
 
-  const menu = element('div', 'jsoneditor-contextmenu')
+  const menu = element('div', 'jsoneditor-contextmenu' + (items.some((i) => i.subtext) ? ' dropdown--rich' : ''))
   menu.style.left = '0'
   menu.style.top = anchor.offsetHeight + 'px'
   menu.appendChild(list)
