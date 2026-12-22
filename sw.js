@@ -1,4 +1,4 @@
-const CACHE = 'jsoneditor-v1'
+const CACHE = 'jsoneditor-v2'
 
 const ASSETS = [
   './',
@@ -11,6 +11,7 @@ const ASSETS = [
   './src/data/documents.js',
   './src/editor/editor.js',
   './src/editor/font-size.js',
+  './src/editor/repair.js',
   './src/editor/toolbar.js',
   './src/platform/clipboard.js',
   './src/platform/idb.js',
