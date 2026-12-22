@@ -19,25 +19,22 @@ export function installToolbar (container, editor) {
     }
     showDropdown(history, items.map((item) => ({
       text: relativeTime(item.timestamp),
-      select: () => editor.set(item.value)
+      select: () => {
+        if (typeof item.value === 'string') editor.setText(item.value)
+        else editor.set(item.value)
+      }
     })))
   }
 
   const save = appendButton(menu, '保存', '保存当前内容到历史记录', '0px')
   save.onclick = async () => {
     save.blur()
-    let value
-    try {
-      value = editor.get()
-    } catch (e) {
-      toast('warn', '格式异常')
-      return
-    }
-    if (value === undefined || JSON.stringify(value) === '{}') {
+    const text = editor.getText()
+    if (!text.trim() || text.trim() === '{}') {
       toast('warn', '无数据')
       return
     }
-    await pushHistory(value)
+    await pushHistory(text)
     toast('good', '保存成功')
   }
 

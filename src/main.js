@@ -40,6 +40,7 @@ async function load () {
 
   const draft = await readDraft()
   if (draft === undefined || draft === null) editor.setText('')
+  else if (typeof draft === 'string') editor.setText(draft)
   else editor.set(draft)
 }
 

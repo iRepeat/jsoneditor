@@ -17,7 +17,7 @@ export function createEditor (container) {
   const editor = new JSONEditor(container, {
     mode: 'code',
     modes: MODES,
-    onChange: () => saveDraft(() => editor.get()),
+    onChange: () => saveDraft(() => editor.getText()),
     // 不给 onError 的话 jsoneditor 会退化成 window.alert
     onError: (error) => toast('bad', error?.message || String(error), ERROR_DURATION),
     // 切模式时 jsoneditor 会重建整个菜单栏，自定义按钮得跟着重装
