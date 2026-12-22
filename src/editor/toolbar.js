@@ -9,7 +9,7 @@ export function installToolbar (container, editor) {
   const menu = container.querySelector('.jsoneditor-menu')
   if (!menu || menu.querySelector('[' + MARKER + ']')) return
 
-  const history = appendButton(menu, '历史 ▾', '最近 5 次手动保存', '25px', '0px')
+  const history = appendButton(menu, '历史 ▾', '最近 20 次手动保存', '25px', '0px')
   history.onclick = async () => {
     history.blur()
     const items = await readHistory()

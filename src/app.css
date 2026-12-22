@@ -146,6 +146,8 @@ body {
 
 .jsoneditor-contextmenu.dropdown--rich .jsoneditor-menu {
   width: 280px;
+  max-height: min(420px, 70vh);
+  overflow-y: auto;
 }
 
 .jsoneditor-contextmenu.dropdown--rich .jsoneditor-menu li.dropdown-item-row {

@@ -2,7 +2,7 @@ import * as idb from '../platform/idb.js'
 
 const DRAFT_KEY = 'draft'
 const HISTORY_KEY = 'history'
-const HISTORY_MAX = 5
+const HISTORY_MAX = 20
 const SAVE_DEBOUNCE = 300
 
 let timer = null
