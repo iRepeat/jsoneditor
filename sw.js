@@ -1,4 +1,4 @@
-const CACHE = 'jsoneditor-v2'
+const CACHE = 'jsoneditor-v3'
 
 const ASSETS = [
   './',

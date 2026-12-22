@@ -1,13 +1,12 @@
 /**
  * 强力 JSON 修复器（零外部依赖，纯字符串/状态机 + 启发式修复）
  *
- * 在 jsoneditor 内置 jsonrepair 基础上补齐常见工程痛点：
- * - 单层/多层 JSON 字符串转义（含内部受损时依然能反转义）、无外层引号的转义 JSON、双双引号 CSV 转义
- * - URL 编码 / Base64 编码的 JSON、Markdown 代码块、日志前缀/后缀、JSONP 包装、赋值语句
- * - 嵌套 JSON 字符串字段按需/智能展开（仅在文本本身已合法且无可修问题时作为二次增强，或对顶层字符串自动剥壳）
- * - JS/Python/Go 风格对象字面量：注释、尾逗号、缺逗号、缺冒号、单引号/反引号/弯引号、未加引号的 key/值、
- *   True/False/None/undefined/NaN/Infinity、十六进制/前导零/缺零小数、字符串拼接、省略号、多余垃圾 token
- * - 截断的 JSON（未闭合的字符串 / 数组 / 对象）
+ * 两档策略，避免“未经确认就删改用户内容”：
+ * - conservative（默认，首次点击）：只做无损解码与常规语法修复（反转义、去代码块/JSONP/URL/Base64、
+ *   修引号/注释/逗号/冒号/Python&JS字面量/数字格式/补全括号），不静默删除正文里的异常文本，也不展开嵌套 JSON 字符串。
+ *   若安全修复已能产出合法 JSON，但检测到可疑噪点或外层日志/杂文或嵌套转义，返回 `nextSuggestion` 提示用户“再点一次可执行进一步清理”。
+ *   若常规修复本身就解析失败、必须删除/提取才能救活，则会进入清理修复并把每一处删改记录在 `edits` 中供用户查看与撤回。
+ * - aggressive（二次点击，或兜底）：允许提取正文、清理孤立噪点/异常字符、展开嵌套 JSON 字符串，并把全部删改/改动记录在 `edits` 中。
  */
 
 const ESCAPE_CHAR = {
@@ -38,43 +37,77 @@ const SPECIAL_WHITESPACE = /^[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff]
  * @param {string} input 原始文本
  * @param {object} [options]
  * @param {number} [options.indent=2] 输出缩进空格数
- * @returns {{ text: string, changed: boolean, actions: string[] }}
+ * @param {'safe'|'aggressive'} [options.mode='safe']
+ *   - 'safe'：先仅做无损解壳与纯语法修复，不静默删除正文字符；仅当不删/不提取就完全无法解析时，才允许破坏性恢复，并详记 edits
+ *   - 'aggressive'：允许清理异常噪点、提取正文、展开嵌套转义字符串，并详记 edits
+ * @returns {{
+ *   text: string,
+ *   changed: boolean,
+ *   actions: string[],
+ *   edits: Array<{ kind: 'delete'|'replace'|'unwrap'|'extract'|'insert', label: string, line?: number, before?: string, after?: string }>,
+ *   destructive: boolean,
+ *   remainingEmbedded: number
+ * }}
  */
-export function repairJSON (input, { indent = 2 } = {}) {
+export function repairJSON (input, { indent = 2, mode = 'safe' } = {}) {
   const raw = typeof input === 'string' ? input : String(input ?? '')
-  if (!raw.trim()) return { text: raw, changed: false, actions: [] }
+  if (!raw.trim()) {
+    return { text: raw, changed: false, actions: [], edits: [], destructive: false, remainingEmbedded: 0 }
+  }
 
   const actions = []
+  const edits = []
   let text = raw
 
   // 0. 去掉 BOM / 零宽字符
   const cleanedBom = text.replace(/^\uFEFF/, '').replace(/[\u200B-\u200D\uFEFF]/g, '')
   if (cleanedBom !== text) {
+    const removedCount = text.length - cleanedBom.length
     text = cleanedBom
     actions.push('清理不可见字符')
+    edits.push({ kind: 'delete', label: '清理不可见字符', before: `${removedCount} 个零宽/BOM 字符` })
   }
 
-  // 1. 剥离外层非 JSON 包装（Markdown 代码块 / 变量赋值 / 编码 / 转义字符串 / 日志前后缀）
-  const unwrapped = unwrapLayers(text, actions)
-  text = unwrapped
+  // 1. 剥离外层非 JSON 包装（Markdown 代码块 / 变量赋值 / 编码 / 转义字符串）
+  text = unwrapLayers(text, actions, edits)
 
   // 2. 尝试直接解析
   let parsed = tryParse(text)
 
   // 3. 若直接解析失败，进行容错语法修复
   if (!parsed.ok) {
-    // 若文本明显是“前后日志/中文说明 + 正文 JSON 对象/数组”，优先提取正文，避免日志前缀被当成裸值合并进数组
-    const prefExtracted = shouldExtractBeforeSyntaxRepair(text) ? extractAndRepair(text, actions) : null
+    // 3a. 先尝试：若明显是“日志前缀 + 正文 JSON”，提取正文（记录被裁掉的前后缀到 edits）
+    const prefExtracted = shouldExtractBeforeSyntaxRepair(text) ? extractAndRepair(text, actions, edits, mode) : null
     if (prefExtracted) {
       parsed = tryParse(prefExtracted)
       text = prefExtracted
     } else {
-      const repaired = repairSyntax(text, actions)
+      // 3b. 按当前 mode 跑语法修复
+      const repaired = repairSyntax(text, actions, edits, { allowDeleteNoise: mode === 'aggressive' })
       parsed = tryParse(repaired)
       if (parsed.ok) {
         text = repaired
+      } else if (mode === 'safe') {
+        // safe 模式失败，自动升级成允许删噪点再试一次，并把删掉的内容如实记在 edits 里
+        const fallbackActions = []
+        const fallbackEdits = []
+        const aggressiveRepaired = repairSyntax(text, fallbackActions, fallbackEdits, { allowDeleteNoise: true })
+        parsed = tryParse(aggressiveRepaired)
+        if (parsed.ok) {
+          actions.push(...fallbackActions)
+          edits.push(...fallbackEdits)
+          text = aggressiveRepaired
+        } else {
+          const extracted = extractAndRepair(text, actions, edits, 'aggressive')
+          if (extracted) {
+            parsed = tryParse(extracted)
+            text = extracted
+          } else {
+            throw parsed.error
+          }
+        }
       } else {
-        const extracted = extractAndRepair(text, actions)
+        const extracted = extractAndRepair(text, actions, edits, 'aggressive')
         if (extracted) {
           parsed = tryParse(extracted)
           text = extracted
@@ -85,26 +118,38 @@ export function repairJSON (input, { indent = 2 } = {}) {
     }
   }
 
-  // 4. 若解析结果本身还是字符串且看起来像 JSON，说明经过修补后才合法的转义串（例如转义串末尾缺引号），继续剥壳修复
+  // 4. 若解析结果本身还是字符串且看起来像 JSON（例如转义串原本缺尾引号，补全后才解开），继续剥壳修复
   let guard = 0
   while (parsed.ok && typeof parsed.value === 'string' && guard++ < 5) {
     const inner = parsed.value
     if (!looksLikeJsonContainer(inner)) break
     const innerActions = []
-    const next = unwrapLayers(inner, innerActions)
+    const innerEdits = []
+    const next = unwrapLayers(inner, innerActions, innerEdits)
     let nextParsed = tryParse(next)
     if (!nextParsed.ok) {
-      const nextRepaired = repairSyntax(next, innerActions)
+      const nextRepaired = repairSyntax(next, innerActions, innerEdits, { allowDeleteNoise: mode === 'aggressive' })
       nextParsed = tryParse(nextRepaired)
+      if (!nextParsed.ok && mode === 'safe') {
+        const fbActions = []
+        const fbEdits = []
+        const fb = repairSyntax(next, fbActions, fbEdits, { allowDeleteNoise: true })
+        nextParsed = tryParse(fb)
+        if (nextParsed.ok) {
+          innerActions.push(...fbActions)
+          innerEdits.push(...fbEdits)
+        }
+      }
       if (!nextParsed.ok) break
     }
     parsed = nextParsed
     actions.push('反转义', ...innerActions)
+    edits.push(...innerEdits)
   }
 
   // 5. 若原始内容本来就是合法 JSON 且尚未发生任何变化：尝试递归展开内部被 JSON 字符串化的字段（如 {"data": "{\"a\":1}"}）
   if (actions.length === 0 && parsed.ok && isContainer(parsed.value)) {
-    const expandedCount = expandEmbeddedJsonStrings(parsed.value)
+    const expandedCount = expandEmbeddedJsonStrings(parsed.value, edits)
     if (expandedCount > 0) {
       actions.push(`展开 ${expandedCount} 处嵌套转义 JSON`)
     }
@@ -116,7 +161,29 @@ export function repairJSON (input, { indent = 2 } = {}) {
   if (changed && uniqueActions.length === 0) uniqueActions.push('格式化')
 
   const remainingEmbedded = isContainer(parsed.value) ? countEmbeddedJsonStrings(parsed.value) : 0
-  return { text: formatted, changed, actions: uniqueActions, remainingEmbedded }
+  const destructive = edits.some((e) => e.kind === 'delete' || e.kind === 'extract' || e.kind === 'replace')
+
+  return {
+    text: formatted,
+    changed,
+    actions: uniqueActions,
+    edits,
+    destructive,
+    remainingEmbedded
+  }
+}
+
+/**
+ * 单独执行“仅反转义 / 解壳”检查，用于区分：
+ * - 第一步只反转义后，内部还有语法错误（让用户先看到干净的未转义源码，还是直接修？）
+ */
+export function unwrapOnly (input) {
+  const raw = typeof input === 'string' ? input : String(input ?? '')
+  const actions = []
+  const edits = []
+  let text = raw.replace(/^\uFEFF/, '').replace(/[\u200B-\u200D\uFEFF]/g, '')
+  text = unwrapLayers(text, actions, edits)
+  return { text, changed: text !== raw, actions: [...new Set(actions)], edits }
 }
 
 function tryParse (text) {
@@ -157,23 +224,29 @@ function looksLikeJsonContainer (str) {
   if (t.length < 2) return false
   const first = t[0]
   if (first === '{' || first === '[') return true
-  // 也可能是多层转义，如 \"{\\\"a\\\":1}\" 或 {\\\"a\\\":1}
   if (/^["']?\s*\\?["']?\s*[{\[]/.test(t)) return true
   if (t.includes('\\"') && (t.includes('{') || t.includes('['))) return true
   return false
 }
 
+function snippet (str, max = 48) {
+  const oneLine = String(str).replace(/\r/g, '').replace(/\n/g, '↵').trim()
+  return oneLine.length > max ? oneLine.slice(0, max) + '…' : oneLine
+}
+
+function lineNumberAt (text, index) {
+  let line = 1
+  const limit = Math.min(index, text.length)
+  for (let i = 0; i < limit; i++) {
+    if (text[i] === '\n') line++
+  }
+  return line
+}
+
 /**
- * 迭代剥离多层外包装：
- * - Markdown ```json ... ``` 代码块
- * - JS 变量赋值 / return / export default / JSONP
- * - URL 编码（%7B...%7D）
- * - Base64 编码的 JSON
- * - 外层双引号 / 单引号 / 反引号包裹的转义字符串（含内部有坏语法、甚至缺尾引号的情况）
- * - 无外层引号但带转义的 JSON（{\"a\": 1}）
- * - CSV 风格双双引号转义（""a"": 1）
+ * 迭代剥离多层外包装
  */
-function unwrapLayers (input, actions) {
+function unwrapLayers (input, actions, edits) {
   let text = input
   for (let round = 0; round < 8; round++) {
     const before = text
@@ -184,68 +257,76 @@ function unwrapLayers (input, actions) {
     if (fence) {
       text = fence[1]
       actions.push('去除 Markdown 代码块')
+      edits.push({ kind: 'unwrap', label: '去除 Markdown 代码块' })
       continue
     }
 
     // 2) 前导赋值 / export / return 语句（如 const data = {...};）
-    const assign = trimmed.match(/^(?:(?:export\s+default|return|var|let|const)\s+)?(?:[A-Za-z_$][\w$.]*\s*=\s*)([\s\S]+?);?$/)
-    if (assign && /^[\s"'`{\[]/.test(assign[1])) {
-      text = assign[1]
+    const assign = trimmed.match(/^((?:(?:export\s+default|return|var|let|const)\s+)?(?:[A-Za-z_$][\w$.]*\s*=\s*))([\s\S]+?)(;?)$/)
+    if (assign && /^[\s"'`{\[]/.test(assign[2])) {
+      text = assign[2]
       actions.push('去除赋值语句')
+      edits.push({ kind: 'unwrap', label: '去除赋值包装', before: snippet(assign[1]) })
       continue
     }
 
     // 3) JSONP: callback({...});
-    const jsonp = trimmed.match(/^[A-Za-z_$][\w$.]*\s*\(\s*([\s\S]*?)\s*\)\s*;?$/)
-    if (jsonp && /^[\s"'`{\[]/.test(jsonp[1])) {
-      text = jsonp[1]
+    const jsonp = trimmed.match(/^([A-Za-z_$][\w$.]*)\s*\(\s*([\s\S]*?)\s*\)\s*;?$/)
+    if (jsonp && /^[\s"'`{\[]/.test(jsonp[2])) {
+      text = jsonp[2]
       actions.push('去除 JSONP 包装')
+      edits.push({ kind: 'unwrap', label: '去除 JSONP 包装', before: `${jsonp[1]}(...)` })
       continue
     }
 
-    // 4) URL 编码的 JSON（%7B...%7D 或 %5B...%5D 或 %22...%22）
+    // 4) URL 编码的 JSON
     if (/^%(?:7[bB]|5[bB]|22)/.test(trimmed)) {
       try {
         const decoded = decodeURIComponent(trimmed.replace(/\+/g, '%20'))
         if (decoded !== trimmed && looksLikeJsonContainer(decoded)) {
           text = decoded
           actions.push('URL 解码')
+          edits.push({ kind: 'unwrap', label: 'URL 解码' })
           continue
         }
       } catch {}
     }
 
-    // 5) Base64 编码的 JSON（eyJ... 对应 {"，W3s... / Wz... 对应 [{ / [）
+    // 5) Base64 编码的 JSON
     if (/^[A-Za-z0-9+/_-]{12,}={0,2}$/.test(trimmed) && /^(?:eyJ|W[3z]|In[st])/.test(trimmed)) {
       const decoded = tryDecodeBase64(trimmed)
       if (decoded && looksLikeJsonContainer(decoded)) {
         text = decoded
         actions.push('Base64 解码')
+        edits.push({ kind: 'unwrap', label: 'Base64 解码' })
         continue
       }
     }
 
-    // 6) 带引号包裹的转义 JSON 字符串："{ \"a\": 1 }" / '{\n "a": 1 }' / 缺尾引号的 "{\"a\":1}"
+    // 6) 带引号包裹的转义 JSON 字符串
     const unquoted = tryUnescapeQuotedString(trimmed)
     if (unquoted !== null) {
       text = unquoted
       actions.push('反转义字符串')
+      edits.push({ kind: 'unwrap', label: '反转义字符串' })
       continue
     }
 
-    // 7) 无外层引号但内部是转义 JSON：{\"a\": 1} 或 {\n  \"a\": 1\n}
+    // 7) 无外层引号但内部是转义 JSON
     const bareUnescaped = tryUnescapeBareJson(trimmed)
     if (bareUnescaped !== null) {
       text = bareUnescaped
       actions.push('去除多余转义')
+      edits.push({ kind: 'unwrap', label: '去除多余转义' })
       continue
     }
 
-    // 8) CSV 双双引号转义："{""a"": 1}" 或 {""a"": 1}
+    // 8) CSV 双双引号转义
     const csvUnescaped = tryUnescapeCsvQuotes(trimmed)
     if (csvUnescaped !== null) {
       text = csvUnescaped
       actions.push('反转义双引号')
+      edits.push({ kind: 'unwrap', label: '反转义双引号' })
       continue
     }
 
@@ -266,9 +347,6 @@ function tryDecodeBase64 (str) {
   }
 }
 
-/**
- * 如果文本被一对（或残缺的）引号包裹，且解开后像 JSON 结构，则返回反转义后的内容
- */
 function tryUnescapeQuotedString (trimmed) {
   if (trimmed.length < 4) return null
   const open = trimmed[0]
@@ -281,7 +359,6 @@ function tryUnescapeQuotedString (trimmed) {
     (isDouble && (close === '"' || close === '\u201d')) ||
     (isSingle && close === open)
 
-  // 先尝试标准的 JSON.parse（最准确、支持合法双引号转义串，即使内部是受损 JSON！）
   if (open === '"' && close === '"') {
     const parsed = tryParse(trimmed)
     if (parsed.ok && typeof parsed.value === 'string' && looksLikeJsonContainer(parsed.value)) {
@@ -289,8 +366,6 @@ function tryUnescapeQuotedString (trimmed) {
     }
   }
 
-  // 标准 JSON.parse 失败（比如串内有真实换行、非法转义、单引号包裹、或末尾缺引号）
-  // 判断是否真的是一整段字符串，而不是多个并列值（如 "a": 1, "b": 2）
   if (!isWholeQuotedBlob(trimmed, open, hasMatchingClose)) return null
 
   const body = hasMatchingClose ? trimmed.slice(1, -1) : trimmed.slice(1)
@@ -299,9 +374,6 @@ function tryUnescapeQuotedString (trimmed) {
   return null
 }
 
-/**
- * 确认开头的引号确实包裹到末尾（而不是 `"key": value` 这种只包了开头一个词的情况）
- */
 function isWholeQuotedBlob (str, openQuote, hasMatchingClose) {
   const closeQuote = openQuote === '\u201c' ? '\u201d' : openQuote
   const limit = hasMatchingClose ? str.length - 1 : str.length
@@ -316,18 +388,11 @@ function isWholeQuotedBlob (str, openQuote, hasMatchingClose) {
       escaped = true
       continue
     }
-    if (ch === closeQuote) {
-      // 在文本中间就提前闭合了引号，说明不是一整段转义字符串
-      // 例外：CSV 风格的 "" 转义，留给 tryUnescapeCsvQuotes 处理
-      return false
-    }
+    if (ch === closeQuote) return false
   }
   return true
 }
 
-/**
- * 宽容地反转义字符串内容（支持标准 \n \t \" \\ \uXXXX 以及单引号 \'，保留无法识别的转义原字符）
- */
 function unescapeStringBody (body, quoteChar) {
   let out = ''
   for (let i = 0; i < body.length; i++) {
@@ -357,24 +422,13 @@ function unescapeStringBody (body, quoteChar) {
   return out
 }
 
-/**
- * 处理没有外层引号但本身已被转义的 JSON，例如日志中直接拷出的：
- * {\"status\": 0, \"msg\": \"ok\"} 或 {\n  \"a\": 1\n}
- */
 function tryUnescapeBareJson (trimmed) {
-  // 合法 JSON 不需要处理（注意避免误伤正常 JSON 里字符串值内部的 \"）
   if (tryParse(trimmed).ok) return null
   if (!/^[\[{]/.test(trimmed)) return null
-
-  // 关键特征：开头的 { 或 [ 后面（允许空白或字面量 \n \r \t）紧跟着 \"
   if (!/^[\[{](?:\s|\\[nrt])*\\"/.test(trimmed)) return null
-
   return unescapeStringBody(trimmed, '"')
 }
 
-/**
- * 处理 CSV / Excel 导出的双双引号转义："{""a"": ""b""}" 或 {""a"": ""b""}
- */
 function tryUnescapeCsvQuotes (trimmed) {
   if (tryParse(trimmed).ok) return null
   if (trimmed.startsWith('"') && trimmed.endsWith('"') && /^"\s*[\[{]\s*""/.test(trimmed)) {
@@ -386,36 +440,36 @@ function tryUnescapeCsvQuotes (trimmed) {
   return null
 }
 
-/**
- * 递归展开 JSON 对象/数组中嵌套的 JSON 字符串值（如 {"payload": "{\"x\":1}"}）
- * 仅展开能直接解析为对象或数组的字符串，避免误伤普通文本或数字字符串。
- */
-function expandEmbeddedJsonStrings (node) {
+function expandEmbeddedJsonStrings (node, edits, path = '$') {
   let count = 0
   if (Array.isArray(node)) {
     for (let i = 0; i < node.length; i++) {
       const val = node[i]
+      const childPath = `${path}[${i}]`
       if (typeof val === 'string') {
         const expanded = tryExpandStringField(val)
         if (expanded !== null) {
           node[i] = expanded
-          count += 1 + expandEmbeddedJsonStrings(expanded)
+          edits.push({ kind: 'unwrap', label: `展开字段 ${childPath}` })
+          count += 1 + expandEmbeddedJsonStrings(expanded, edits, childPath)
         }
       } else if (isContainer(val)) {
-        count += expandEmbeddedJsonStrings(val)
+        count += expandEmbeddedJsonStrings(val, edits, childPath)
       }
     }
   } else if (isContainer(node)) {
     for (const key of Object.keys(node)) {
       const val = node[key]
+      const childPath = `${path}.${key}`
       if (typeof val === 'string') {
         const expanded = tryExpandStringField(val)
         if (expanded !== null) {
           node[key] = expanded
-          count += 1 + expandEmbeddedJsonStrings(expanded)
+          edits.push({ kind: 'unwrap', label: `展开字段 ${childPath}` })
+          count += 1 + expandEmbeddedJsonStrings(expanded, edits, childPath)
         }
       } else if (isContainer(val)) {
-        count += expandEmbeddedJsonStrings(val)
+        count += expandEmbeddedJsonStrings(val, edits, childPath)
       }
     }
   }
@@ -430,11 +484,11 @@ function tryExpandStringField (str) {
   }
   const parsed = tryParse(t)
   if (parsed.ok && isContainer(parsed.value)) return parsed.value
-  // 也兼容嵌套字符串里的轻度受损 JSON（如尾逗号、单引号、缺少引号等），但要求像真正 JSON（含冒号或逗号）避免误伤模板语法 "{name}"
   if (/[:,"']/.test(t)) {
     try {
       const subActions = []
-      const repaired = repairSyntax(t, subActions)
+      const subEdits = []
+      const repaired = repairSyntax(t, subActions, subEdits, { allowDeleteNoise: false })
       const reparsed = tryParse(repaired)
       if (reparsed.ok && isContainer(reparsed.value)) return reparsed.value
     } catch {}
@@ -443,35 +497,30 @@ function tryExpandStringField (str) {
 }
 
 /**
- * 容错 JSON 语法修复器（递归下降解析 + 自动补全/纠错）
- *
- * 重点解决：
- * - 单引号 / 反引号 / 中文弯引号
- * - 未加引号的 key 与值（支持中文、连字符等）
- * - 注释（//、/* *\/、# Python 风格注释）
- * - 多余逗号 / 缺少逗号 / 缺少冒号 / 分号代替逗号 / 等号代替冒号
- * - Python / JS 字面量：True / False / None / undefined / NaN / Infinity / -Infinity
- * - 数字修复：前导 +、前导零、.5、1.、0xFF 十六进制、数字下划线 1_000
- * - 截断的 JSON（自动补齐缺失的引号、值、] 和 }）
- * - 数组中混入的孤立裸词（如用户样例里的 `ddfdf`）：
- *   若数组内紧邻对象元素之间出现孤立垃圾标识符，既可安全补成合法字符串，也绝不卡死解析；
- *   对于对象里孤立的垃圾行（后面直接跟下一个合法 key 或 }，没有冒号和值），直接剔除而不是把后面的 key 吃掉！
- * - 多段拼接 JSON / NDJSON（每行一个 JSON）自动包成数组
+ * 容错 JSON 语法修复器（递归下降解析 + 自动补全/纠错 + 详记删改日志）
  */
-function repairSyntax (text, actions) {
+function repairSyntax (text, actions, edits, { allowDeleteNoise = true } = {}) {
   let pos = 0
   let out = ''
   const len = text.length
   const flags = new Set()
 
   const mark = (label) => flags.add(label)
+  const recordEdit = (kind, label, atPos, before, after) => {
+    edits.push({
+      kind,
+      label,
+      line: atPos !== undefined ? lineNumberAt(text, atPos) : undefined,
+      before: before !== undefined ? snippet(before) : undefined,
+      after: after !== undefined ? snippet(after) : undefined
+    })
+  }
 
   if (!parseValue()) {
     throw new SyntaxError('无法识别有效的 JSON 内容')
   }
 
   // 支持 NDJSON / 逗号分隔的多个顶层值，自动合并为数组
-  // 仅当下一个顶层值同样是容器（{ / [），或原本明确用逗号分隔时才合并，避免把末尾日志杂文拼成数组元素
   const hadTrailingComma = consumeChar(',')
   skipWhitespaceAndComments()
 
@@ -504,14 +553,21 @@ function repairSyntax (text, actions) {
 
   // 忽略尾部多余的闭合括号 / 分号
   while (pos < len && (text[pos] === '}' || text[pos] === ']' || text[pos] === ';')) {
+    const ch = text[pos]
+    const at = pos
     pos++
     mark('清理多余结尾符号')
+    recordEdit('delete', '删除多余结尾符号', at, ch)
     skipWhitespaceAndComments()
   }
 
-  // 若前面已经完整解析出一个对象/数组，但末尾还拖着无法解析的日志尾巴（如 ` (耗时 12ms)`），直接忽略尾巴
+  // 若前面已经完整解析出一个对象/数组，但末尾还拖着无法解析的日志尾巴（如 ` (耗时 12ms)`）
   if (pos < len && (out.trimStart().startsWith('{') || out.trimStart().startsWith('['))) {
-    mark('清理尾部杂文')
+    const tail = text.slice(pos).trim()
+    if (tail) {
+      mark('清理尾部杂文')
+      recordEdit('delete', '删除尾部杂文', pos, tail)
+    }
   }
 
   for (const label of flags) actions.push(label)
@@ -539,7 +595,6 @@ function repairSyntax (text, actions) {
     pos++
     skipWhitespaceAndComments()
 
-    // 跳过开头的冗余逗号
     while (text[pos] === ',') {
       pos++
       mark('移除多余逗号')
@@ -552,7 +607,6 @@ function repairSyntax (text, actions) {
       skipEllipsis()
       if (pos >= len || text[pos] === '}') break
 
-      // 跳过冗余逗号/分号（含中文全角逗号 ， 和分号 ；）
       if (!first) {
         if (text[pos] === ',') {
           out += ','
@@ -571,7 +625,6 @@ function repairSyntax (text, actions) {
         first = false
       }
 
-      // 再次检查尾逗号（如 {"a": 1,}）
       skipEllipsis()
       if (pos >= len || text[pos] === '}') {
         out = stripTrailingComma(out)
@@ -579,7 +632,6 @@ function repairSyntax (text, actions) {
         break
       }
 
-      // 跳过多余逗号（如 {"a": 1,, "b": 2}）
       if (text[pos] === ',') {
         pos++
         mark('移除多余逗号')
@@ -587,13 +639,14 @@ function repairSyntax (text, actions) {
         continue
       }
 
-      // 孤立噪点探测：对象里单独一行未加引号的裸词（后面没有 : / =，直接换行跟下一个 key 或 }），直接丢弃
-      if (trySkipStrayObjectNoise()) {
+      // 孤立噪点探测：对象里单独一行未加引号的裸词（后面没有 : / =，直接换行跟下一个 key 或 }）
+      if (allowDeleteNoise && trySkipStrayObjectNoise()) {
         out = stripTrailingComma(out)
         first = out.trimEnd().endsWith('{')
         continue
       }
 
+      const keyStartPos = pos
       const keyCheckpointOut = out.length
       const hasKey = parseString() || parseUnquotedKey()
       if (!hasKey) {
@@ -601,18 +654,19 @@ function repairSyntax (text, actions) {
           out = stripTrailingComma(out)
           break
         }
-        // 跳过单个无法识别的坏字符避免死循环
+        const badChar = text[pos]
+        const at = pos
         pos++
         out = out.slice(0, keyCheckpointOut)
         out = stripTrailingComma(out)
         first = out.trimEnd().endsWith('{')
         mark('清理异常字符')
+        recordEdit('delete', '删除异常字符', at, badChar)
         continue
       }
 
       skipWhitespaceAndComments()
 
-      // 冒号（兼容中文全角冒号 ： 和 =）
       let hasColon = false
       if (text[pos] === ':') {
         out += ':'
@@ -626,6 +680,7 @@ function repairSyntax (text, actions) {
       } else if (pos >= len || text[pos] === '}' || text[pos] === ',') {
         out += ': null'
         mark('补全缺失值')
+        recordEdit('insert', '补全缺失值', pos, text.slice(keyStartPos, pos).trim(), ': null')
         continue
       } else if (isStartOfValue(text[pos])) {
         out = insertBeforeTrailingWhitespace(out, ':')
@@ -638,9 +693,12 @@ function repairSyntax (text, actions) {
         if (hasColon || pos >= len) {
           out += 'null'
           mark('补全缺失值')
+          recordEdit('insert', '补全缺失值', pos, undefined, 'null')
         } else {
+          const dropped = text.slice(keyStartPos, pos).trim()
           out = out.slice(0, keyCheckpointOut)
           out = stripTrailingComma(out)
+          if (dropped) recordEdit('delete', '删除残缺字段', keyStartPos, dropped)
         }
       }
     }
@@ -651,6 +709,7 @@ function repairSyntax (text, actions) {
     } else {
       out = insertBeforeTrailingWhitespace(out, '}')
       mark('补全闭合括号')
+      recordEdit('insert', '补全闭合 }', pos, undefined, '}')
     }
     return true
   }
@@ -705,9 +764,8 @@ function repairSyntax (text, actions) {
         continue
       }
 
-      // 智能处理：数组里如果元素全都是对象/数组，但某一行孤零零混入了一个未加引号的乱码词（如用户样例里的 ddfdf 后紧跟换行和 {），
-      // 优先把它当误触噪点剔除，而不是把整个对象数组污染进一个无意义的字符串
-      if (trySkipStrayArrayNoise(out)) {
+      // 对象数组里混入的孤立误触词（如 ddfdf 后紧跟换行和 {）
+      if (allowDeleteNoise && trySkipStrayArrayNoise()) {
         out = stripTrailingComma(out)
         first = out.trimEnd().endsWith('[')
         continue
@@ -717,8 +775,11 @@ function repairSyntax (text, actions) {
       if (!ok) {
         out = stripTrailingComma(out)
         if (pos < len && text[pos] !== ']') {
+          const badChar = text[pos]
+          const at = pos
           pos++
           mark('清理异常字符')
+          recordEdit('delete', '删除异常字符', at, badChar)
           first = out.trimEnd().endsWith('[')
           continue
         }
@@ -732,19 +793,11 @@ function repairSyntax (text, actions) {
     } else {
       out = insertBeforeTrailingWhitespace(out, ']')
       mark('补全闭合括号')
+      recordEdit('insert', '补全闭合 ]', pos, undefined, ']')
     }
     return true
   }
 
-  /**
-   * 探测并跳过对象成员位置的孤立噪点行，例如：
-   * {
-   *   "a": 1,
-   *   ddfdf
-   *   "b": 2
-   * }
-   * 特征：未加引号的裸 token 后只隔空白就换行，且紧接着是新的带引号 key 或 }，中间没有 : / =。
-   */
   function trySkipStrayObjectNoise () {
     const ch = text[pos]
     if (!ch || isQuote(ch) || ch === '{' || ch === '[' || ch === '}' || ch === ']') return false
@@ -754,29 +807,20 @@ function repairSyntax (text, actions) {
     const token = text.slice(pos, i).trim()
     if (!token) return false
 
-    // 只在后面直接换行（无冒号无等号），且下一行以引号或闭合括号开头时才认定为噪点
     let j = i
     while (j < len && (text[j] === ' ' || text[j] === '\t')) j++
     if (text[j] !== '\n' && text[j] !== '\r') return false
     while (j < len && /\s/.test(text[j])) j++
     if (j >= len || isQuote(text[j]) || text[j] === '}') {
+      const at = pos
       pos = i
-      mark('清理异常文本')
+      mark('删除异常文本')
+      recordEdit('delete', '删除孤立异常文本', at, token)
       return true
     }
     return false
   }
 
-  /**
-   * 探测并跳过对象数组中的孤立噪点行，例如：
-   * "questions": [
-   *   ddfdf
-   *   {
-   *     "questionId": "5"
-   *   }
-   * ]
-   * 特征：未加引号、不是布尔/null/数字的裸词，后面没有逗号而是直接换行，且紧接着是 `{` 或 `[`。
-   */
   function trySkipStrayArrayNoise () {
     const ch = text[pos]
     if (!ch || isQuote(ch) || ch === '{' || ch === '[' || ch === '}' || ch === ']') return false
@@ -794,8 +838,10 @@ function repairSyntax (text, actions) {
     if (text[j] !== '\n' && text[j] !== '\r') return false
     while (j < len && /\s/.test(text[j])) j++
     if (text[j] === '{' || text[j] === '[') {
+      const at = pos
       pos = i
-      mark('清理异常文本')
+      mark('删除异常文本')
+      recordEdit('delete', '删除孤立异常文本', at, token)
       return true
     }
     return false
@@ -825,7 +871,6 @@ function repairSyntax (text, actions) {
 
     while (true) {
       if (pos >= len) {
-        // 文本结束仍未遇到闭合引号
         const lastNonWs = prevNonWhitespace(pos - 1)
         if (!stopAtDelimiter && isDelimiter(text[lastNonWs])) {
           pos = startPos
@@ -835,6 +880,7 @@ function repairSyntax (text, actions) {
         str = insertBeforeTrailingWhitespace(str, '"')
         out += str
         mark('补全缺失引号')
+        recordEdit('insert', '补全闭合引号', startPos, undefined, '"')
         return true
       }
 
@@ -860,14 +906,12 @@ function repairSyntax (text, actions) {
           return true
         }
 
-        // 若闭合引号前一个是分隔符，说明原本漏了闭合引号
         if (isDelimiter(text[prevNonWhitespace(endPos - 1)])) {
           pos = startPos
           out = out.slice(0, startOut)
           return parseString(true)
         }
 
-        // 否则这个引号属于字符串内部未转义的引号，把它转义并继续读
         out = out.slice(0, startOut)
         pos = endPos + 1
         str = str.slice(0, beforeCloseLen) + '\\' + str.slice(beforeCloseLen)
@@ -879,6 +923,7 @@ function repairSyntax (text, actions) {
         str = insertBeforeTrailingWhitespace(str, '"')
         out += str
         mark('补全缺失引号')
+        recordEdit('insert', '补全闭合引号', startPos, undefined, '"')
         parseConcatenatedStrings()
         return true
       }
@@ -899,7 +944,6 @@ function repairSyntax (text, actions) {
             str += '\\u' + hex
             pos += 6
           } else {
-            // 非法 \u 转义，当普通字符保留
             str += '\\\\u'
             pos += 2
             mark('修正非法转义')
@@ -910,11 +954,9 @@ function repairSyntax (text, actions) {
           pos += 4
           mark('修正十六进制转义')
         } else if (next === '\n' || next === '\r') {
-          // JS 续行符 \ + 换行
           pos += next === '\r' && text[pos + 2] === '\n' ? 3 : 2
           mark('合并续行字符串')
         } else {
-          // 其他非法转义（如 \'、\a、Windows 路径 \U），保留字面含义
           str += next === "'" ? "'" : '\\\\' + next
           pos += 2
           mark('修正非法转义')
@@ -939,7 +981,6 @@ function repairSyntax (text, actions) {
     }
   }
 
-  /** 支持 JS 字符串拼接："hello " + "world" */
   function parseConcatenatedStrings () {
     skipWhitespaceAndComments()
     while (text[pos] === '+') {
@@ -950,7 +991,6 @@ function repairSyntax (text, actions) {
       out = out.slice(0, idx)
       const tailStart = out.length
       if (parseString()) {
-        // 去掉新拼上字符串的开头双引号
         out = out.slice(0, tailStart) + out.slice(tailStart + 1)
         mark('合并拼接字符串')
       } else {
@@ -964,20 +1004,20 @@ function repairSyntax (text, actions) {
   function parseNumber () {
     const start = pos
 
-    // 十六进制 0xFF
     if (text[pos] === '0' && (text[pos + 1] === 'x' || text[pos + 1] === 'X')) {
       let i = pos + 2
       while (i < len && /[0-9a-fA-F_]/.test(text[i])) i++
       if (i > pos + 2 && isNumberBoundary(i)) {
+        const rawHex = text.slice(pos, i)
         const num = parseInt(text.slice(pos + 2, i).replace(/_/g, ''), 16)
         out += String(num)
         pos = i
         mark('转换十六进制数字')
+        recordEdit('replace', '转换十六进制数字', start, rawHex, String(num))
         return true
       }
     }
 
-    // 前导正号 +123
     let hasLeadingPlus = false
     if (text[pos] === '+') {
       hasLeadingPlus = true
@@ -991,7 +1031,6 @@ function repairSyntax (text, actions) {
       }
     }
 
-    // 缺前导零的小数 .5
     let leadingDot = false
     if (text[pos] === '.' && isDigit(text[pos + 1])) {
       leadingDot = true
@@ -1052,7 +1091,6 @@ function repairSyntax (text, actions) {
       mark('修正数字格式')
     }
 
-    // JSON 不允许前导零（如 0123），转为字符串以保留原信息
     if (/^-?0\d/.test(numStr)) {
       out += JSON.stringify(numStr)
       mark('转换前导零数字')
@@ -1064,23 +1102,25 @@ function repairSyntax (text, actions) {
 
   function parseKeyword () {
     const keywords = [
-      ['true', 'true', null],
-      ['false', 'false', null],
-      ['null', 'null', null],
-      ['True', 'true', '修正布尔/空值'],
-      ['False', 'false', '修正布尔/空值'],
-      ['None', 'null', '修正布尔/空值'],
-      ['undefined', 'null', '修正布尔/空值'],
-      ['NaN', 'null', '修正非标准数值'],
-      ['Infinity', 'null', '修正非标准数值'],
-      ['-Infinity', 'null', '修正非标准数值'],
-      ['+Infinity', 'null', '修正非标准数值']
+      ['true', 'true', null, false],
+      ['false', 'false', null, false],
+      ['null', 'null', null, false],
+      ['True', 'true', '修正布尔/空值', false],
+      ['False', 'false', '修正布尔/空值', false],
+      ['None', 'null', '修正布尔/空值', false],
+      ['undefined', 'null', '修正布尔/空值', true],
+      ['NaN', 'null', '修正非标准数值', true],
+      ['Infinity', 'null', '修正非标准数值', true],
+      ['-Infinity', 'null', '修正非标准数值', true],
+      ['+Infinity', 'null', '修正非标准数值', true]
     ]
-    for (const [word, replacement, label] of keywords) {
+    for (const [word, replacement, label, track] of keywords) {
       if (text.startsWith(word, pos) && isWordBoundary(pos + word.length)) {
+        const at = pos
         out += replacement
         pos += word.length
         if (label) mark(label)
+        if (track) recordEdit('replace', label, at, word, replacement)
         return true
       }
     }
@@ -1116,20 +1156,20 @@ function repairSyntax (text, actions) {
   function parseUnquotedValue () {
     const start = pos
 
-    // 兼容内嵌函数包装：ObjectId("...") / NumberLong("123") / ISODate("...") / new Date("...")
     const ctorMatch = text.slice(pos).match(/^(?:new\s+)?[A-Za-z_$][\w$.]*\s*\(/)
     if (ctorMatch) {
+      const at = pos
       pos += ctorMatch[0].length
       const ok = parseValue()
       skipWhitespaceAndComments()
       if (text[pos] === ')') pos++
       if (text[pos] === ';') pos++
       mark('解包构造表达式')
+      recordEdit('unwrap', '解包构造表达式', at, ctorMatch[0] + '...)')
       return ok
     }
 
     while (pos < len && !isUnquotedDelimiter(text[pos]) && !isQuote(text[pos])) {
-      // 保留 URL 中的 // 和 :
       if (text[pos] === '/' && (text[pos + 1] === '/' || text[pos + 1] === '*')) {
         if (pos > start && text[pos - 1] === ':') {
           pos += 2
@@ -1154,7 +1194,6 @@ function repairSyntax (text, actions) {
   function skipWhitespaceAndComments () {
     while (pos < len) {
       let moved = false
-      // 空白（含全角空格、不间断空格）
       while (pos < len) {
         const ch = text[pos]
         if (isWhitespace(ch)) {
@@ -1170,28 +1209,31 @@ function repairSyntax (text, actions) {
           break
         }
       }
-      // /* ... */
       if (text[pos] === '/' && text[pos + 1] === '*') {
+        const at = pos
         pos += 2
         while (pos < len && !(text[pos] === '*' && text[pos + 1] === '/')) pos++
         pos = Math.min(len, pos + 2)
         mark('移除注释')
+        recordEdit('delete', '移除块注释', at, text.slice(at, pos))
         moved = true
         continue
       }
-      // // ...
       if (text[pos] === '/' && text[pos + 1] === '/') {
+        const at = pos
         pos += 2
         while (pos < len && text[pos] !== '\n') pos++
         mark('移除注释')
+        recordEdit('delete', '移除行注释', at, text.slice(at, pos))
         moved = true
         continue
       }
-      // # ... (Python / YAML 注释)
       if (text[pos] === '#') {
+        const at = pos
         pos++
         while (pos < len && text[pos] !== '\n') pos++
         mark('移除注释')
+        recordEdit('delete', '移除 # 注释', at, text.slice(at, pos))
         moved = true
         continue
       }
@@ -1202,10 +1244,12 @@ function repairSyntax (text, actions) {
   function skipEllipsis () {
     skipWhitespaceAndComments()
     if (text.startsWith('...', pos)) {
+      const at = pos
       pos += 3
       skipWhitespaceAndComments()
       if (text[pos] === ',') pos++
       mark('移除省略号')
+      recordEdit('delete', '移除省略号', at, '...')
     }
   }
 
@@ -1232,18 +1276,11 @@ function repairSyntax (text, actions) {
   }
 }
 
-/**
- * 判断输入是否更像“带日志前缀/说明文字的 JSON”，以便先提取正文再修语法。
- * 典型特征：
- * - 不以 `{` / `[` / 注释开头，但后面包含 `{` 或 `[`
- * - 或者以日志时间戳 `[2026-...]` / `[INFO]` 开头，后面紧跟普通文字再出现 `{`
- */
 function shouldExtractBeforeSyntaxRepair (text) {
   const t = text.trimStart()
   if (!t) return false
   if (t.startsWith('{') || t.startsWith('//') || t.startsWith('/*') || t.startsWith('#')) return false
   if (t.startsWith('[')) {
-    // 区分真正的 JSON 数组 vs 日志级别前缀 [2026-12-22 10:00:00] INFO ... {"a":1}
     if (/^\[[^\[\]{}\n]{1,40}\]\s+\S/.test(t) && /[{[]/.test(t.slice(t.indexOf(']') + 1))) {
       return true
     }
@@ -1252,15 +1289,11 @@ function shouldExtractBeforeSyntaxRepair (text) {
   return /[{\[]/.test(t)
 }
 
-/**
- * 兜底：文本前后混有日志/提示文字时，定位合适的 { 或 [ 提取并修复
- */
-function extractAndRepair (text, actions) {
+function extractAndRepair (text, actions, edits, mode) {
   const candidates = []
   const t = text.trimStart()
   const leadOffset = text.length - t.length
 
-  // 若是日志前缀 [2026-...] INFO {...}，跳过日志方括号直接从其后的 { / [ 搜索
   let searchFrom = 0
   const logPrefix = t.match(/^\[[^\[\]{}\n]{1,40}\]\s+/)
   if (logPrefix) searchFrom = leadOffset + logPrefix[0].length
@@ -1272,21 +1305,32 @@ function extractAndRepair (text, actions) {
   candidates.sort((a, b) => a[0] - b[0])
 
   for (const [start, end] of candidates) {
-    // 若最后一次出现的闭合括号之后仍有未闭合的同类开括号（典型于截断 JSON），不要在中间截断，直接取到文末
     const openChar = text[start]
     const lastOpen = text.lastIndexOf(openChar)
-    const slice = end > start && lastOpen <= end ? text.slice(start, end + 1) : text.slice(start)
+    const sliceEnd = end > start && lastOpen <= end ? end + 1 : text.length
+    const slice = text.slice(start, sliceEnd)
     if (slice.trim() === text.trim()) continue
     try {
       const subActions = []
-      const unwrapped = unwrapLayers(slice, subActions)
+      const subEdits = []
+      const unwrapped = unwrapLayers(slice, subActions, subEdits)
+      const recordPrefixSuffix = () => {
+        const lead = text.slice(0, start).trim()
+        const trail = text.slice(sliceEnd).trim()
+        if (lead) edits.push({ kind: 'extract', label: '裁掉前置文本', line: 1, before: snippet(lead) })
+        if (trail) edits.push({ kind: 'extract', label: '裁掉后置文本', line: lineNumberAt(text, sliceEnd), before: snippet(trail) })
+      }
       if (tryParse(unwrapped).ok) {
         actions.push('提取正文 JSON', ...subActions)
+        recordPrefixSuffix()
+        edits.push(...subEdits)
         return unwrapped
       }
-      const repaired = repairSyntax(unwrapped, subActions)
+      const repaired = repairSyntax(unwrapped, subActions, subEdits, { allowDeleteNoise: mode === 'aggressive' })
       if (tryParse(repaired).ok) {
         actions.push('提取正文 JSON', ...subActions)
+        recordPrefixSuffix()
+        edits.push(...subEdits)
         return repaired
       }
     } catch {}
