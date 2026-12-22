@@ -74,9 +74,8 @@ function enhanceRepair (container, editor) {
       // 若后续修复会删除/改写正文内容，首次点击停在“已无损反转义”这一步，把控制权交给用户
       if (!probe || probe.destructive) {
         applyRepairedText(editor, unwrapped.text)
-        const unwrapLabel = unwrapped.actions.join('、') || '反转义'
         const previewLines = probe ? formatEditDetails(probe.edits) : []
-        toast('warn', `已${unwrapLabel}，内部仍有语法错误（再点一次自动修复）`, {
+        toast('warn', '已反转义，仍有语法错误，再点一次修复', {
           duration: 5000,
           details: previewLines.map((line) => '待修复：' + line),
           actions: [undoAction]
@@ -95,14 +94,14 @@ function enhanceRepair (container, editor) {
 
       applyRepairedText(editor, result.text)
 
-      const summary = result.actions.slice(0, 3).join('、')
+      const summary = result.actions.slice(0, 2).join('、')
       const hint = result.remainingEmbedded > 0
-        ? `（再点一次可展开 ${result.remainingEmbedded} 处嵌套转义）`
+        ? `（再点展开 ${result.remainingEmbedded} 处嵌套）`
         : ''
       const details = formatEditDetails(result.edits)
 
       if (result.destructive) {
-        toast('warn', `已修复（含内容删改）：${summary}${hint}`, {
+        toast('warn', `已修复（有删改）：${summary}${hint}`, {
           duration: 6000,
           details,
           actions: [undoAction]

@@ -25,8 +25,8 @@ body {
 }
 
 .toast {
-  max-width: min(440px, 92vw);
-  padding: 10px 14px;
+  max-width: min(600px, 92vw);
+  padding: 9px 14px;
   border-radius: 3px;
   color: #fff;
   font-family: sans-serif;
@@ -49,6 +49,13 @@ body {
 
 .toast__message {
   flex: 1;
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .toast__message {
+    white-space: normal;
+  }
 }
 
 .toast__btn {
